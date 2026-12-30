@@ -1,0 +1,690 @@
+# Bruce 1.17 build: alap 1.17 + Claude-javitasok + a TE sajat valtoztatasaid (overrides/).
+# A sajat modositott fajljaidat tedd az overrides/ mappaba, az eredetivel AZONOS utvonalon,
+# pl. overrides/src/core/display.cpp - ezek a forditas elott rakerulnek a forrasra.
+# Eredeti projekt: https://github.com/BruceDevices/firmware (1.17 cimke)
+name: Bruce 1.17 gombos firmware
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    defaults:
+      run:
+        working-directory: bruce
+    steps:
+      - name: Sajat repo letoltese (overrides mappa)
+        uses: actions/checkout@v4
+        with:
+          path: self
+          persist-credentials: false
+
+      - name: Bruce 1.17 letoltese
+        uses: actions/checkout@v4
+        with:
+          repository: BruceDevices/firmware
+          ref: "1.17"
+          submodules: recursive
+          path: bruce
+          persist-credentials: false
+
+      - name: Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Rendszer-fuggosegek
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-multilib libc6-dev-i386
+
+      - name: PlatformIO telepitese
+        run: pip install platformio requests esptool intelhex
+
+      - name: A sajat board beirasa
+        run: |
+          set -e
+          mkdir -p "$(dirname boards/esp32-s3-st7735-btn/esp32-s3-st7735-btn.ini)"
+          cat > "boards/esp32-s3-st7735-btn/esp32-s3-st7735-btn.ini" <<'VEGE_boards_esp32_s3_st7735_btn_esp32_s3_st7735_btn_ini'
+          ; ESP32-S3-WROOM-1-N16R8 + 1.8" ST7735 (128x160) + 5 gomb + NRF24 + IR
+          ; Kezi epitesu Flipper-szeru eszkoz. Lab-kiosztas:
+          ;   TFT:  SCK=5, SDA/MOSI=6, DC/A0=7, RST=15, CS=16, LED=4, MISO=41
+          ;   NRF24: SCK=10, MOSI=11, MISO=41, CSN=47, CE=21 (kulon SPI-vezerlo)
+          ;   IR:   TX=1, RX=2
+          ;   Gombok (lab es GND koze): BAL=9, JOBB=42, FEL=12, LE=13, OK=14
+
+          [env:esp32-s3-st7735-btn]
+          board = esp32s3
+          board_build.arduino.memory_type = qio_opi
+          board_build.f_flash = 80000000L
+          board_build.flash_mode = qio
+          board_build.partitions = custom_16Mb.csv
+          build_src_filter = ${env.build_src_filter} +<../boards/esp32-s3-st7735-btn>
+          build_unflags =
+          	-DARDUINO_USB_CDC_ON_BOOT=1
+          build_flags =
+          	${env.build_flags}
+          	-Iboards/esp32-s3-st7735-btn
+
+          	; ==================== Framework Control Flags ====================
+          	-DARDUINO_USB_CDC_ON_BOOT=1  ; Serial a natik USB-CDC-n
+          	-DARDUINO_USB_MODE=1  ; ESP32-S3 USB-OTG/CDC mod
+          	-DBOARD_HAS_PSRAM=1
+          	-DDISABLE_ALL_LIBRARY_WARNINGS
+
+          	; ==================== Feature gates ====================
+          	-DHAS_5_BUTTONS  ; D-pad stilusu navigacio ot gombbal
+
+          	; ==================== Library Flags (TFT_eSPI, ST7735 128x160) ====
+          	-D USE_TFT_ESPI=1
+          	-DUSER_SETUP_LOADED=1
+          	-DUSE_HSPI_PORT=1
+          	-DST7735_DRIVER=1
+          	-DST7735_GREENTAB3
+          	-DTFT_RGB_ORDER=TFT_BGR
+          	-DTFT_WIDTH=128
+          	-DTFT_HEIGHT=160
+          	-DTFT_MOSI=6
+          	-DTFT_SCLK=5
+          	-DTFT_MISO=41
+          	-DTFT_CS=16
+          	-DTFT_DC=7
+          	-DTFT_RST=15
+          	-DTFT_BL=4
+          	-DTFT_BACKLIGHT_ON=HIGH
+          	-DSMOOTH_FONT=1
+          	-DSPI_FREQUENCY=27000000
+          	-DSPI_READ_FREQUENCY=16000000
+          	-DTOUCH_CS=-1
+
+          	; ==================== Environment Flags ====================
+          	-DDEVICE_NAME='"ESP32-S3 ST7735 gombos"'
+          	-DROTATION=3
+          	-DBTN_ALIAS='"OK"'
+
+          	; Infra lab-parok a menuhoz (a tenyleges labat az interface.cpp allitja)
+          	-DIR_TX_PINS='{{"Pin TX 1", 1}}'
+          	-DIR_RX_PINS='{{"Pin RX 2", 2}}'
+          	-DRF_TX_PINS='{{"Unavailable", -1}}'
+          	-DRF_RX_PINS='{{"Unavailable", -1}}'
+
+          lib_deps =
+          	${env.lib_deps}
+          VEGE_boards_esp32_s3_st7735_btn_esp32_s3_st7735_btn_ini
+          mkdir -p "$(dirname boards/esp32-s3-st7735-btn/interface.cpp)"
+          cat > "boards/esp32-s3-st7735-btn/interface.cpp" <<'VEGE_boards_esp32_s3_st7735_btn_interface_cpp'
+          #include "core/powerSave.h"
+          #include "hal/device.h"
+          #include "hal/inputs/buttons.h"
+          #include <interface.h>
+
+          // Ot nyomogomb a lab es a GND koze kotve (belso felhuzassal).
+          #define L_BTN 9   // BAL
+          #define R_BTN 42  // JOBB
+          #define UP_BTN 12 // FEL
+          #define DW_BTN 13 // LE
+          #define SEL_BTN 14 // OK
+
+          static DeviceButtons buttonsCfg() { return DeviceButtons{L_BTN, R_BTN, UP_BTN, DW_BTN, SEL_BTN}; }
+
+          /***************************************************************************************
+          ** Function name: _setup_gpio()
+          ** Location: main.cpp
+          ** Description:   initial setup for the device
+          ***************************************************************************************/
+          void _setup_gpio() {
+              bruceConfigPins.rotation = 3;
+
+              // Infra: kulon adó (TX) és vevő (RX) modul.
+              bruceConfigPins.irTx = 1;
+              bruceConfigPins.irRx = 2;
+
+              // Nincs egypines RF (CC1101) ezen az eszkozon.
+              bruceConfigPins.rfTx = -1;
+              bruceConfigPins.rfRx = -1;
+
+              // Buszok. A kijelzo sajat labakon van; ezek a kulso/radios buszok.
+              bruceConfigPins.uart_bus = {(gpio_num_t)44, (gpio_num_t)43};   // rx, tx
+              bruceConfigPins.gps_bus = {(gpio_num_t)44, (gpio_num_t)43};    // rx, tx
+              bruceConfigPins.badusb_bus = {(gpio_num_t)44, (gpio_num_t)43}; // rx, tx
+
+              // Altalanos SPI busz (sck, miso, mosi, cs) -- a radioval kozos vonalak.
+              bruceConfigPins.outer_bus = {(gpio_num_t)5, (gpio_num_t)41, (gpio_num_t)6, (gpio_num_t)47};
+              bruceConfigPins.PN532_bus = {(gpio_num_t)5, (gpio_num_t)41, (gpio_num_t)6, (gpio_num_t)47};
+              bruceConfigPins.CC1101_bus = {
+                  (gpio_num_t)5, (gpio_num_t)41, (gpio_num_t)6, GPIO_NUM_NC, GPIO_NUM_NC, GPIO_NUM_NC
+              }; // sck, miso, mosi, cs, gdo0, gdo2
+
+              // NRF24L01 kulon SPI-vezerlon (sck=10, mosi=11 kulon labon): sck, miso, mosi, cs(ss), ce
+              bruceConfigPins.NRF24_bus = {
+                  (gpio_num_t)10, (gpio_num_t)41, (gpio_num_t)11, (gpio_num_t)47, (gpio_num_t)21
+              };
+
+              // Nincs beepitett SD; ha lenne, a kijelzo SPI-jen osztozna.
+              bruceConfigPins.SDCARD_bus = {(gpio_num_t)5, (gpio_num_t)41, (gpio_num_t)6, GPIO_NUM_NC};
+
+              hal_buttons_init(buttonsCfg(), 5);
+
+              bruceConfig.colorInverted = 0;
+          }
+
+          /***************************************************************************************
+          ** Function name: _post_setup_gpio()
+          ** Description:   second stage gpio setup
+          ***************************************************************************************/
+          void _post_setup_gpio() {
+              pinMode(TFT_BL, OUTPUT);
+              digitalWrite(TFT_BL, HIGH);
+          }
+
+          /*********************************************************************
+          ** Function: _setBrightness
+          **********************************************************************/
+          void _setBrightness(uint8_t brightval) { analogWrite(TFT_BL, brightval); }
+
+          /*********************************************************************
+          ** Function: InputHandler
+          **********************************************************************/
+          void InputHandler(void) { hal_buttons_poll_5(buttonsCfg()); }
+
+          /*********************************************************************
+          ** Function: powerOff
+          **********************************************************************/
+          void powerOff() {}
+
+          /*********************************************************************
+          ** Function: checkReboot
+          **********************************************************************/
+          void checkReboot() {}
+          VEGE_boards_esp32_s3_st7735_btn_interface_cpp
+          git diff --stat
+          ls boards/esp32-s3-st7735-btn
+
+      - name: Konyvtar-verziok rogzitese
+        run: |
+          python - <<'PY_VEGE'
+          # Konyvtarak rogzitese a Bruce 1.17 kiadasanak napjan (2026-11-12) ervenyes verziora.
+          CSERE = [
+              ('earlephilhower/ESP8266SAM@^1.1.0', 'earlephilhower/ESP8266SAM@1.1.0'),
+              ('ESP8266Audio@^2.4.1',             'ESP8266Audio@2.4.1'),
+              ('bitbank2/AnimatedGIF',            'bitbank2/AnimatedGIF@2.2.0'),
+              ('bblanchon/ArduinoJson',           'bblanchon/ArduinoJson@7.4.3'),
+          ]
+          t = open('platformio.ini').read().split('\n')
+          for regi, uj in CSERE:
+              hely = [i for i, s in enumerate(t) if s.strip() == regi]
+              assert hely, regi
+              for i in hely:
+                  t[i] = '\t' + uj
+          open('platformio.ini', 'w').write('\n'.join(t))
+          print('Rogzitett konyvtarak:', len(CSERE))
+
+          PY_VEGE
+
+      - name: Kijelzo-eltolas javitasa (ST7735 GREENTAB3 0,0)
+        run: |
+          python - <<'PY_DISP'
+          # A fork keszitoje (VHNF) felfedezte, hogy ez a konkret ST7735 panel GREENTAB3-mal
+          # 0,0 eltolast kivan, nem a gyari 2-est. Enelkul a kep szele elcsuszik / "glitch"-el.
+          import glob, re
+          f = glob.glob(".pio/libdeps/*/TFT_eSPI/TFT_Drivers/ST7735_Rotation.h")
+          if not f:
+              f = glob.glob("lib/TFT_eSPI/TFT_Drivers/ST7735_Rotation.h")
+          assert f, "ST7735_Rotation.h nem talalhato"
+          p = f[0]
+          s = open(p).read()
+          # Minden GREENTAB3 blokkban az elso colstart/rowstart ertek 0,0 legyen.
+          blokk = re.compile(
+              r"(tabcolor == INITR_GREENTAB3\) \{\s*\n\s*writedata\([^;]*\);\s*\n\s*colstart = )\d+(;\s*\n\s*rowstart = )\d+(;)"
+          )
+          s2, n = blokk.subn(r"\g<1>0\g<2>0\g<3>", s)
+          assert n == 4, f"vart 4 GREENTAB3 blokk, talalt: {n}"
+          open(p, "w").write(s2)
+          print(f"GREENTAB3 eltolas 0,0-ra allitva {n} helyen ({p})")
+          PY_DISP
+
+      - name: D-pad navigacio finomitasa (BAL=azonnali vissza, FEL=megszakitas)
+        run: |
+          python - <<'PY_NAV'
+          # 1) Egyetlen BAL megnyomas is legyen azonnali "vissza" minden menuben/almenuben
+          #    (eddig csak a BAL+JOBB egyutt nyomva mukodott vissza gombkent). A fomenuben
+          #    (a futtatando dolgok listajaban) a BAL/JOBB tovabbra is lapoz, nem valtozik.
+          p = "src/core/display.cpp"
+          s = open(p).read()
+          regi = """        if (menuType != MENU_TYPE_MAIN && check(EscPress)) {
+                      index = -1;
+                      break;
+                  }
+          """
+          uj = regi + """#if defined(HAS_5_BUTTONS)
+                  // Egyetlen BAL megnyomas is legyen vissza gomb, ha nem a fomenuben vagyunk.
+                  if (menuType != MENU_TYPE_MAIN && check(PrevPress)) {
+                      index = -1;
+                      break;
+                  }
+          #endif
+          """
+          n = s.count(regi)
+          assert n == 1, n
+          open(p, "w").write(s.replace(regi, uj, 1))
+          print("display.cpp: BAL=vissza patch kesz")
+
+          # 2) A beepitett billentyuzeten a FEL gomb szakitsa meg a szerkesztest (ugyanugy,
+          #    mintha az "Ex" gombot valasztanad ki) -- igy BAL/JOBB ott tovabbra is a
+          #    kurzort mozgatja balra/jobbra, nem lesz belole vissza gomb.
+          p = "src/core/mykeyboard.cpp"
+          s = open(p).read()
+          regi = """                if (check(UpPress)) {
+                              y--;
+                              if (y < -1) y = KeyboardHeight - 1;
+
+                              // Skip over keys with '\\0' value when moving upwards
+                              if (y >= 0 && y < KeyboardHeight && x >= 0 && x < KeyboardWidth) {
+                                  while (keys[y][x][caps] == '\\0') {
+                                      y--;
+                                      if (y < 0) {
+                                          y = -1;
+                                          break;
+                                      }
+                                  }
+                              }
+
+                              redraw = true;
+                          }
+          """
+          uj = """                if (check(UpPress)) {
+                              current_text = "\\x1B"; // ESC karakter - ugyanaz, mint az "Ex" gomb
+                              break;
+                          }
+          """
+          n = s.count(regi)
+          assert n == 1, n
+          open(p, "w").write(s.replace(regi, uj, 1))
+          print("mykeyboard.cpp: FEL=megszakitas patch kesz")
+
+          # 3) A fenyero-csuszkan a FEL gomb is zarja be mentes nelkul (ugyanaz, mint az Esc).
+          #    BAL/JOBB ott tovabbra is a fenyerot csokkenti/noveli, nem valtozik.
+          p = "src/core/settings.cpp"
+          s = open(p).read()
+          regi = "        if (check(EscPress) || returnToMenu) {\n"
+          uj = "        if (check(EscPress) || check(UpPress) || returnToMenu) {\n"
+          n = s.count(regi)
+          assert n == 1, n
+          open(p, "w").write(s.replace(regi, uj, 1))
+          print("settings.cpp: fenyero FEL=megszakitas patch kesz")
+
+          PY_NAV
+
+      - name: Hosszu uzenetek gorgetese (ha nem fer ki a kijelzore)
+        run: |
+          python - <<'PY_STRIPE'
+          # A kis kijelzonkre nem minden hosszu info/warning/error szoveg fer ki egyben --
+          # eddig ilyenkor a doboz egyszeruen tullogott a kijelzo tetejen/aljan, es nem
+          # lehetett megnezni a hianyzo sorokat. Most, ha nem fer ki, egy gorgetheto
+          # nezetre valtunk: FEL/LE (es JOBB) lapoz, OK/Esc (5-gombos eszkozon BAL is) zar.
+          p = "src/core/display.cpp"
+          s = open(p).read()
+          regi = """    int lineHeight = LH * size + 2;
+              int boxHeight = wrappedLines.size() * lineHeight + 8;
+
+              tft.drawPixel(0, 0, 0);
+              tft.fillRoundRect(
+                  BORDER_PAD_X, tftHeight / 2 - boxHeight / 2, tftWidth - 2 * BORDER_PAD_X, boxHeight, 7, bgcolor
+              );
+              tft.setTextColor(fgcolor, bgcolor);
+              tft.setTextSize(size);
+
+              // Draw each line centered
+              int startY = tftHeight / 2 - (wrappedLines.size() * lineHeight) / 2;
+              for (size_t i = 0; i < wrappedLines.size(); i++) {
+                  tft.drawCentreString(wrappedLines[i], tftWidth / 2, startY + i * lineHeight);
+              }
+          }
+          """
+          uj = """    int lineHeight = LH * size + 2;
+              int boxHeight = wrappedLines.size() * lineHeight + 8;
+
+              // Ha a szoveg nem fer ki egyben a kijelzonkre, gorgetheto nezetre valtunk,
+              // hogy minden sor elolvashato legyen, ne logjon ki a doboz teteje/alja.
+              int maxBoxHeight = tftHeight - 8;
+              if (boxHeight > maxBoxHeight && wrappedLines.size() > 1) {
+                  int maxVisibleLines = (maxBoxHeight - 8 - lineHeight) / lineHeight;
+                  if (maxVisibleLines < 1) maxVisibleLines = 1;
+
+                  int boxX = BORDER_PAD_X;
+                  int boxW = tftWidth - 2 * BORDER_PAD_X;
+                  int boxY = (tftHeight - maxBoxHeight) / 2;
+
+                  size_t first = 0;
+                  bool redraw = true;
+                  while (1) {
+                      if (redraw) {
+                          tft.fillRoundRect(boxX, boxY, boxW, maxBoxHeight, 7, bgcolor);
+                          tft.setTextColor(fgcolor, bgcolor);
+                          tft.setTextSize(size);
+                          int y = boxY + 4;
+                          for (size_t i = first; i < wrappedLines.size() && i < first + (size_t)maxVisibleLines; i++) {
+                              tft.drawCentreString(wrappedLines[i], tftWidth / 2, y);
+                              y += lineHeight;
+                          }
+                          String hint;
+                          if (first > 0 && first + maxVisibleLines < wrappedLines.size()) hint = "^/v  OK";
+                          else if (first > 0) hint = "^  OK";
+                          else hint = "v  OK";
+                          tft.drawCentreString(hint, tftWidth / 2, boxY + maxBoxHeight - lineHeight + 2);
+                          redraw = false;
+                      }
+                      if (check(NextPress) || check(DownPress)) {
+                          if (first + maxVisibleLines < wrappedLines.size()) {
+                              first++;
+                              redraw = true;
+                          }
+                      }
+                      if (check(UpPress)) {
+                          if (first > 0) {
+                              first--;
+                              redraw = true;
+                          }
+                      }
+                      bool dismissPressed = check(SelPress) || check(EscPress);
+          #if defined(HAS_5_BUTTONS)
+                      if (check(PrevPress)) dismissPressed = true;
+          #endif
+                      if (dismissPressed) break;
+                      vTaskDelay(pdMS_TO_TICKS(10));
+                  }
+                  AnyKeyPress = true; // a hivo displayError/Warning/Info/Success azonnal lezarhassa a sajat varasat
+                  return;
+              }
+
+              tft.drawPixel(0, 0, 0);
+              tft.fillRoundRect(
+                  BORDER_PAD_X, tftHeight / 2 - boxHeight / 2, tftWidth - 2 * BORDER_PAD_X, boxHeight, 7, bgcolor
+              );
+              tft.setTextColor(fgcolor, bgcolor);
+              tft.setTextSize(size);
+
+              // Draw each line centered
+              int startY = tftHeight / 2 - (wrappedLines.size() * lineHeight) / 2;
+              for (size_t i = 0; i < wrappedLines.size(); i++) {
+                  tft.drawCentreString(wrappedLines[i], tftWidth / 2, startY + i * lineHeight);
+              }
+          }
+          """
+          n = s.count(regi)
+          assert n == 1, n
+          open(p, "w").write(s.replace(regi, uj, 1))
+          print("display.cpp: hosszu uzenet gorgetes patch kesz")
+
+          PY_STRIPE
+
+      - name: Gomb teszt menupont (Config > System Config > Advanced)
+        run: |
+          python - <<'PY_TESZT'
+          # Uj "Gomb teszt" pont a Config > System Config > Advanced menube, hogy egy helyen
+          # ki lehessen probalni az osszes uj gombviselkedest: BAL=azonnali vissza, billentyuzet
+          # FEL=megszakitas, fenyero-csuszka FEL=megszakitas, hosszu uzenet gorgetese.
+          p = "src/core/menu_items/ConfigMenu.cpp"
+          s = open(p).read()
+          regi = '            {"Network Creds",   [this]() { setNetworkCredsMenu(); }},\n'
+          uj = regi + '''            {"Gomb teszt",
+                       [this]() {
+                           std::vector<Option> tOpts = {
+                               {"Ezt valaszd ki", []() {}},
+                               {"Ide ne lepj be", []() {}},
+                               {"Vagy ide",       []() {}},
+                           };
+                           loopOptions(tOpts, MENU_TYPE_SUBMENU, "1) BAL = azonnal vissza");
+
+                           String szoveg = keyboard("", 30, "2) Irj be valamit (FEL=megszakitas)");
+                           displayInfo(
+                               szoveg == "\\x1B" ? "Megszakitva - FEL mukodott!" : ("Beirtad: " + szoveg), true
+                           );
+
+                           displayInfo("3) Jon a fenyero. FEL vagy Esc kilep mentes nelkul.", true);
+                           setBrightnessMenu();
+
+                           displayInfo(
+                               "4) Hosszu teszt uzenet a gorgeteshez. FEL/LE/JOBB lapoz, OK vagy BAL zar be. "
+                               "Harmadik sor. Negyedik sor. Otodik sor. Hatodik sor. Hetedik sor. Nyolcadik sor. "
+                               "Kilencedik sor. Ez mar a vege, szep munka!",
+                               true
+                           );
+                       }                                                     },
+          '''
+          n = s.count(regi)
+          assert n == 1, n
+          open(p, "w").write(s.replace(regi, uj, 1))
+          print("ConfigMenu.cpp: Gomb teszt menupont hozzaadva")
+
+          PY_TESZT
+
+      - name: Kilepes egy BAL-lal + egy nyomas egy lepes + hosszu feliratok levagasa
+        run: |
+          python - <<'PY_NAV2'
+          import io
+          def rep(path, pairs):
+              s=open(path,encoding='utf-8').read()
+              for old,new,n in pairs:
+                  c=s.count(old)
+                  assert c==n, (path, repr(old[:60]), 'found', c, 'want', n)
+                  s=s.replace(old,new)
+              open(path,'w',encoding='utf-8').write(s)
+
+          # 1) globals.h
+          rep('include/globals.h',[(
+          "extern String menuOptionLabel;",
+          "extern String menuOptionLabel;\nextern volatile bool keepLeftLiteral;",1)])
+
+          # 2) main.cpp
+          rep('src/main.cpp',[(
+          'String menuOptionLabel = "";',
+          'String menuOptionLabel = "";\nvolatile bool keepLeftLiteral = false;',1)])
+
+          # 3) hal poll_5: teljes fuggveny csere - elengedes-figyeles (nincs tobblepes) + BAL=vissza
+          rep('src/hal/inputs/buttons.cpp',[(
+          """void hal_buttons_poll_5(const DeviceButtons &cfg) {
+              static unsigned long tm = 0;
+              if (millis() - tm < 200 && !LongPress) return;
+
+              bool prev = pressed(cfg.btn1, cfg.activeHigh);
+              bool next = pressed(cfg.btn2, cfg.activeHigh);
+              bool up = pressed(cfg.btn3, cfg.activeHigh);
+              bool down = pressed(cfg.btn4, cfg.activeHigh);
+              bool sel = pressed(cfg.btn5, cfg.activeHigh);
+
+              if (!(prev || next || up || down || sel)) return;
+              tm = millis();
+              if (!wakeUpScreen()) AnyKeyPress = true;
+              else return;
+
+              if (prev && next) {
+                  EscPress = true;
+                  return;
+              }
+              if (prev) PrevPress = true;
+              if (next) NextPress = true;
+              if (up) {
+                  UpPress = true;
+                  PrevPagePress = true;
+              }
+              if (down) {
+                  DownPress = true;
+                  NextPagePress = true;
+              }
+              if (sel) SelPress = true;
+          }""",
+          """void hal_buttons_poll_5(const DeviceButtons &cfg) {
+              static unsigned long tm = 0;
+              static bool wasDown = false;
+
+              bool prev = pressed(cfg.btn1, cfg.activeHigh);
+              bool next = pressed(cfg.btn2, cfg.activeHigh);
+              bool up = pressed(cfg.btn3, cfg.activeHigh);
+              bool down = pressed(cfg.btn4, cfg.activeHigh);
+              bool sel = pressed(cfg.btn5, cfg.activeHigh);
+
+              // Egy lenyomas = egy lepes: amig barmelyik gomb nyomva van, nem lep ujra,
+              // csak elengedes utan. Igy egy nyomasra nem ugrik tobbet, es a pergest is kiszuri.
+              if (!(prev || next || up || down || sel)) {
+                  wasDown = false;
+                  return;
+              }
+              if (wasDown || millis() - tm < 150) return;
+              tm = millis();
+              wasDown = true;
+
+              if (!wakeUpScreen()) AnyKeyPress = true;
+              else return;
+
+              // Egyetlen BAL is legyen azonnali vissza, ha nem a fomenuben vagyunk es nem
+              // a billentyuzeten/csuszkan (ott a keepLeftLiteral tartja meg a BAL eredeti funkciojat).
+              if ((prev && next) || (prev && menuOptionType != MENU_TYPE_MAIN && !keepLeftLiteral)) {
+                  EscPress = true;
+                  return;
+              }
+              if (prev) PrevPress = true;
+              if (next) NextPress = true;
+              if (up) {
+                  UpPress = true;
+                  PrevPagePress = true;
+              }
+              if (down) {
+                  DownPress = true;
+                  NextPagePress = true;
+              }
+              if (sel) SelPress = true;
+          }""",1)])
+
+          # 4) keyboard: keepLeftLiteral true at entry, false before return
+          rep('src/core/mykeyboard.cpp',[(
+          """    resetTftDisplay();
+              touchPoint.Clear();
+
+              /* SUPPORT VARIABLES */""",
+          """    resetTftDisplay();
+              touchPoint.Clear();
+              keepLeftLiteral = true; // a billentyuzeten a BAL maradjon kurzormozgatas, ne vissza
+
+              /* SUPPORT VARIABLES */""",1),(
+          """    return current_text;
+          }""",
+          """    keepLeftLiteral = false;
+              return current_text;
+          }""",1)])
+
+          # 5) brightness: keepLeftLiteral true/false
+          rep('src/core/settings.cpp',[(
+          """void setBrightnessMenu() {
+              returnToMenu = false;""",
+          """void setBrightnessMenu() {
+              returnToMenu = false;
+              keepLeftLiteral = true; // a fenyeronel a BAL/JOBB allitson, ne lepjen ki""",1),(
+          """        vTaskDelay(pdMS_TO_TICKS(1));
+              }
+              tft.fillScreen(bruceConfig.bgColor);
+          }""",
+          """        vTaskDelay(pdMS_TO_TICKS(1));
+              }
+              keepLeftLiteral = false;
+              tft.fillScreen(bruceConfig.bgColor);
+          }""",1)])
+
+          # 6) drawSubmenu: hosszu feliratok levagasa, hogy ne logjanak ki
+          rep('src/core/display.cpp',[(
+          """void drawSubmenu(int index, std::vector<Option> &options, const char *title) {
+              drawStatusBar();""",
+          """void drawSubmenu(int index, std::vector<Option> &options, const char *title) {
+              drawStatusBar();
+              int _subMaxW = tftWidth - 2 * (BORDER_PAD_X + 1);
+              auto fitLabel = [&](const String &s, int ts) -> String {
+                  int cw = LW * ts;
+                  if (cw <= 0) return s;
+                  int maxc = _subMaxW / cw;
+                  if ((int)s.length() <= maxc) return s;
+                  if (maxc <= 1) return s.substring(0, 1);
+                  return s.substring(0, maxc - 1) + "~";
+              };""",1),(
+          """        tft.drawCentreString(options[idx].label, tftWidth / 2, y, SMOOTH_FONT);""",
+          """        tft.drawCentreString(fitLabel(options[idx].label, FM), tftWidth / 2, y, SMOOTH_FONT);""",2),(
+          """    tft.drawCentreString(options[index].label, tftWidth / 2, middle - selectedTextH / 2, SMOOTH_FONT);""",
+          """    String _selLbl = fitLabel(options[index].label, selectedTextSize);
+              tft.drawCentreString(_selLbl, tftWidth / 2, middle - selectedTextH / 2, SMOOTH_FONT);""",1),(
+          "strlen(options[index].label.c_str())","_selLbl.length()",2)])
+          print("OK, patches applied")
+          PY_NAV2
+
+      - name: Evil Portal allapotkep tomoritese (ne logjon le a kijelzorol)
+        run: |
+          python - <<'PY_EP'
+          def rep(path, pairs):
+              s=open(path,encoding='utf-8').read()
+              for old,new,n in pairs:
+                  c=s.count(old)
+                  assert c==n, (path, repr(old[:50]), 'found', c, 'want', n)
+                  s=s.replace(old,new)
+              open(path,'w',encoding='utf-8').write(s)
+
+          # Evil Portal elo allapotkep: tomoritjuk, hogy ne logjon le a kis kijelzorol.
+          # A ket hosszu URL-sor egy rovid IP + path sorra, az ures sorok ki, Portal+Notif egy sorban.
+          rep('src/modules/wifi/evil_portal.cpp',[(
+          '''    String apIp = WiFi.softAPIP().toString();
+              padprintln("");
+              if (bruceConfig.evilPortalEndpoints.showEndpoints) {
+                  if (bruceConfig.evilPortalEndpoints.allowGetCreds) {
+                      padprintln("-> " + apIp + bruceConfig.evilPortalEndpoints.getCredsEndpoint + " -> get creds");
+                  } else {
+                      padprintln("-> cred access disabled");
+                  }
+                  if (bruceConfig.evilPortalEndpoints.allowSetSsid) {
+                      padprintln("-> " + apIp + bruceConfig.evilPortalEndpoints.setSsidEndpoint + " -> set ssid");
+                  } else {
+                      padprintln("-> SSID change disabled");
+                  }
+              } else {
+                  padprintln("Endpoints hidden");
+              }
+              padprintln("");
+
+              padprintln("Captive Portal: ACTIVE");
+              padprintln("Notifications: ENABLED");''',
+          '''    String apIp = WiFi.softAPIP().toString();
+              if (bruceConfig.evilPortalEndpoints.showEndpoints) {
+                  padprintln("IP: " + apIp);
+                  String paths = "";
+                  if (bruceConfig.evilPortalEndpoints.allowGetCreds) paths += bruceConfig.evilPortalEndpoints.getCredsEndpoint + " ";
+                  else paths += "(creds off) ";
+                  if (bruceConfig.evilPortalEndpoints.allowSetSsid) paths += bruceConfig.evilPortalEndpoints.setSsidEndpoint;
+                  else paths += "(ssid off)";
+                  padprintln(paths);
+              } else {
+                  padprintln("Endpoints hidden");
+              }
+              padprintln("Portal: ACTIVE  Notif: ON");''',1)])
+          print("evil_portal tomoritve")
+          PY_EP
+
+      - name: Sajat valtoztatasok ramasolasa (overrides/)
+        run: |
+          if [ -d "$GITHUB_WORKSPACE/self/overrides" ] && [ -n "$(ls -A "$GITHUB_WORKSPACE/self/overrides" 2>/dev/null)" ]; then
+            echo "Sajat modositott fajlok ramasolasa a Bruce forrasra:"
+            cp -rv "$GITHUB_WORKSPACE/self/overrides/." .
+          else
+            echo "Nincs (vagy ures) overrides/ mappa - csak az alap + Claude-javitasok epulnek."
+          fi
+
+      - name: Forditas
+        run: platformio run -e esp32-s3-st7735-btn
+
+      - name: Kesz fajl mentese
+        uses: actions/upload-artifact@v4
+        with:
+          name: bruce-1_17-gombos-firmware
+          path: bruce/Bruce-esp32-s3-st7735-btn.bin
+          if-no-files-found: error
